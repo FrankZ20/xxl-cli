@@ -37,6 +37,25 @@ xxl version
 xxl self-update
 ```
 
+## 安装 AI Agent Skill（Claude Code / Codex / Cursor / Antigravity）
+
+仓库内置了配套的 [`skills/xxl-cli/SKILL.md`](skills/xxl-cli/SKILL.md)，让 AI Coding Agent 能自动规范地查询执行器、排查任务报错日志、触发 `--watch` 验证并遵守生产环境写保护规则。
+
+使用 `skills` CLI 一键全局安装：
+
+```bash
+npx skills add FrankZ20/xxl-cli -g
+```
+
+或无 Node.js 环境下直接拉取安装到 `~/.agents/skills/xxl-cli`（并软链至 Claude Code / Codex）：
+
+```bash
+mkdir -p ~/.agents/skills/xxl-cli ~/.claude/skills ~/.codex/skills
+curl -fsSL https://raw.githubusercontent.com/FrankZ20/xxl-cli/main/skills/xxl-cli/SKILL.md -o ~/.agents/skills/xxl-cli/SKILL.md
+ln -sfn ~/.agents/skills/xxl-cli ~/.claude/skills/xxl-cli
+ln -sfn ~/.agents/skills/xxl-cli ~/.codex/skills/xxl-cli
+```
+
 ## 快速开始：配置环境与登录
 
 交互式初始化环境并登录（适配 XXL-Job 2.4.x 控制台会话及所有需要登录的调度中心）：
