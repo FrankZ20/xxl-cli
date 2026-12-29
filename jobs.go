@@ -22,13 +22,26 @@ func (c *Client) listJobs(start, length, group, triggerStatus int, desc, handler
 }
 
 func (c *Client) jobByID(id int) (map[string]any, error) {
-	p, err := c.listJobs(0, 1000, 0, -1, "", "", "")
-	if err != nil {
-		return nil, err
-	}
-	for _, j := range p.Data {
-		if int(idField(j)) == id {
-			return j, nil
+	const pageSize = 200
+	for start := 0; ; {
+		p, err := c.listJobs(start, pageSize, 0, -1, "", "", "")
+		if err != nil {
+			return nil, err
+		}
+		for _, j := range p.Data {
+			if int(idField(j)) == id {
+				return j, nil
+			}
+		}
+		if len(p.Data) == 0 {
+			break
+		}
+		start += len(p.Data)
+		if p.RecordsTotal > 0 && start >= p.RecordsTotal {
+			break
+		}
+		if len(p.Data) < pageSize {
+			break
 		}
 	}
 	return nil, fmt.Errorf("没有找到 id=%d 的任务", id)
@@ -262,7 +275,7 @@ func jobCreate(g *globals, args []string) int {
 		fmt.Fprintf(os.Stderr, "创建失败: %v\n", err)
 		return exitErr
 	}
-	id := strings.Trim(string(content), `"`)
+	id := strings.Trim(strings.TrimSpace(string(content)), `"`)
 	fmt.Printf("创建成功，id=%s（默认停止状态）\n", id)
 	fmt.Printf("启用: xxl job start --id %s\n", id)
 	return exitOK

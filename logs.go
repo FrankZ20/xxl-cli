@@ -108,6 +108,9 @@ func buildFilterTime(since string) (string, error) {
 	now := time.Now()
 	var start time.Time
 	if d, err := time.ParseDuration(since); err == nil {
+		if d <= 0 {
+			return "", fmt.Errorf("--since 持续时间必须大于 0（如 2h、24h）")
+		}
 		start = now.Add(-d)
 	} else if t, err := time.ParseInLocation("2006-01-02 15:04:05", since, time.Local); err == nil {
 		start = t

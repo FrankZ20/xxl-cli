@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"strconv"
@@ -54,13 +53,12 @@ func (g *globals) client() (*Client, error) {
 	if api == "" {
 		api = "auto"
 	}
-	jar, _ := cookiejar.New(nil)
+	// 不使用 http.Client.Jar：Cookie 由 Client 显式通过请求头管理，避免 302 附带 Set-Cookie 与续期后的新 Cookie 冲突叠加。
 	return &Client{
 		baseURL: strings.TrimRight(addr, "/"),
 		token:   token,
 		http: &http.Client{
 			Timeout: g.timeout,
-			Jar:     jar,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -102,6 +100,13 @@ func (c *Client) renewSession() error {
 		return fmt.Errorf("登录会话已过期或未登录：请执行 xxl config login%s 登录", nameFlag)
 	}
 
+	// 若通过 --addr 或 XXL_ADDR 覆盖了目标地址，拒绝将原 profile 的凭据发给新地址，也禁止污染原 profile 的 Cookie。
+	profileAddr := strings.TrimRight(strings.TrimSpace(c.profile.Addr), "/")
+	if profileAddr != "" && strings.TrimRight(c.baseURL, "/") != profileAddr {
+		return fmt.Errorf("当前目标地址 %s 与 profile %q 配置地址 %s 不一致，为防凭据泄露已跳过自动续期；请使用对应 --server 或先登录该环境",
+			c.baseURL, c.profileName, profileAddr)
+	}
+
 	username := strings.TrimSpace(c.profile.Username)
 	pw, prompted := c.resolveRenewPassword(username)
 	if pw == "" {
@@ -121,13 +126,15 @@ func (c *Client) renewSession() error {
 	}
 
 	c.profile.Cookie = newCookie
-	if prompted && c.profileName != "" && c.profile.PasswordEnv == "" && c.profile.Password == "" {
+	if prompted && !c.profile.NoKeyring && c.profileName != "" && c.profile.PasswordEnv == "" && c.profile.Password == "" {
 		if kerr := keyringSet(c.profileName, username, pw); kerr == nil {
 			c.profile.Keyring = true
 		}
 	}
 	if c.cfg != nil && c.cfgPath != "" {
-		_ = saveConfig(c.cfg, c.cfgPath)
+		if serr := saveConfig(c.cfg, c.cfgPath); serr != nil {
+			fmt.Fprintf(os.Stderr, "警告: 会话已续期但写回配置文件失败（%v），下次执行可能需重新登录\n", serr)
+		}
 	}
 	return nil
 }
@@ -138,7 +145,7 @@ func (c *Client) resolveRenewPassword(username string) (pw string, prompted bool
 			return v, false
 		}
 	}
-	if c.profileName != "" {
+	if c.profileName != "" && (c.profile == nil || !c.profile.NoKeyring) {
 		if v, err := keyringGet(c.profileName); err == nil && v != "" {
 			return v, false
 		}
@@ -262,12 +269,14 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// truncate 按 Unicode rune 截断，避免截断多字节 UTF-8 中文字符产生乱码。
 func truncate(s string, n int) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= n {
+	runes := []rune(s)
+	if len(runes) <= n {
 		return s
 	}
-	return s[:n] + "..."
+	return string(runes[:n]) + "..."
 }
 
 // valueString 兼容 JSON 数字/字符串/布尔，统一转成字符串。
@@ -315,6 +324,9 @@ func idField(m map[string]any) int64 {
 		return int64(x)
 	case string:
 		n, _ := strconv.ParseInt(x, 10, 64)
+		return n
+	case json.Number:
+		n, _ := x.Int64()
 		return n
 	}
 	return 0

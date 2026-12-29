@@ -12,7 +12,9 @@
 curl -fsSL https://raw.githubusercontent.com/FrankZ20/xxl-cli/main/install.sh | sh
 ```
 
-国内办公网若访问 `raw.githubusercontent.com` 较慢，可通过加速地址拉取安装脚本（脚本内部会通过官方 `api.github.com` 强制校验二进制包 SHA256，防止篡改）：
+脚本默认直连 GitHub 下载二进制压缩包，若国内办公网下载大文件超时会自动回退加速镜像，并**强制核对官方 `api.github.com` 返回的 SHA256 摘要**。
+
+若 `raw.githubusercontent.com` 也无法访问，可通过加速镜像拉取安装脚本（注意：经第三方镜像拉取脚本本身需信任该镜像源）：
 
 ```bash
 curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/FrankZ20/xxl-cli/main/install.sh | sh
@@ -24,7 +26,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/FrankZ20/xxl-cli
 irm https://raw.githubusercontent.com/FrankZ20/xxl-cli/main/install.ps1 | iex
 ```
 
-国内办公网加速：
+若 `raw.githubusercontent.com` 无法访问（经第三方镜像拉取脚本本身需信任该镜像源）：
 
 ```powershell
 irm https://ghfast.top/https://raw.githubusercontent.com/FrankZ20/xxl-cli/main/install.ps1 | iex
@@ -84,16 +86,18 @@ xxl config login --name beta --addr https://xxl-beta.example.com/xxl-job-admin -
   - **macOS**：系统钥匙串（Keychain）
   - **Windows**：Windows 凭据管理器（Credential Manager）
   - **Linux**：`secret-tool`（libsecret）；无桌面服务器可配合 `--password-env XXL_PASS` 或 `--save-password`
-- 日常执行命令直接复用缓存 Cookie；**当检测到会话过期（`302 -> /toLogin`）时，CLI 会自动从系统凭据库或环境变量取出密码，静默调用 `/login` 续期并写回新 Cookie，无缝重试当前命令**。
+- 日常执行命令直接复用缓存 Cookie；**当检测到会话过期（`302 -> /toLogin` 或返回登录页 HTML）时，CLI 会自动从系统凭据库或环境变量取出密码，静默调用 `/login` 续期并写回新 Cookie，无缝重试当前命令**。
 - 若个别环境接入了外部网关 SSO 无法直接提交账号密码，可追加 `--browser` 走本地临时代理网页登录。
 
 ### OpenAPI Token 模式（2.2 / 2.3）
 
-若调度中心对 `/api/jobinfo/*` 开放了 `XXL-JOB-ACCESS-TOKEN` 鉴权，可使用 `config init` 初始化（交互终端下同样会提示配置该环境的默认 `author`）：
+若调度中心对 `/api/jobinfo/*` 开放了 `XXL-JOB-ACCESS-TOKEN` 鉴权，可使用 `config init` 初始化（交互终端下同样会提示配置该环境的默认 `author`；注意 `config init --password` 为明文写入 `0600` 配置文件，若使用账号密码登录更推荐使用 `xxl config login` 存系统凭据库）：
 
 ```bash
 xxl config init --name dev --addr http://127.0.0.1:8080/xxl-job-admin --token-env XXL_DEV_TOKEN
 ```
+
+常用环境变量覆盖：`XXL_ADDR`、`XXL_TOKEN`、`XXL_CONFIG`、`XXL_UPDATE_BASE`、`XXL_GITHUB_REPO`、`XXL_GITHUB_MIRROR`、`XXL_GITHUB_TOKEN`。
 
 管理多环境：
 

@@ -20,8 +20,19 @@ jobs:
         with:
           go-version: "1.22"
 
-      - name: Run tests
-        run: go test -v ./...
+      - name: Cross-platform go vet
+        run: |
+          go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+
+      - name: Run unit tests with race detector
+        run: go test -race -v ./...
+
+      - name: Validate shell scripts
+        run: |
+          sh -n install.sh
+          bash -n release.sh
 
       - name: Build multi-platform archives
         env:
@@ -33,10 +44,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ github.ref_name }}
         run: |
+          extra_flags=""
+          case "$VERSION" in
+            *-*) extra_flags="--prerelease" ;;
+          esac
           if gh release view "$VERSION" >/dev/null 2>&1; then
             gh release upload "$VERSION" "dist/$VERSION/"* --clobber
           else
             gh release create "$VERSION" "dist/$VERSION/"* \
               --title "$VERSION" \
-              --generate-notes
+              --generate-notes \
+              $extra_flags
           fi

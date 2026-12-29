@@ -10,12 +10,15 @@ import (
 	"time"
 )
 
-func (c *Client) latestLogID(jobID int) int64 {
+func (c *Client) latestLogID(jobID int) (int64, error) {
 	p, err := c.listLogs(0, 1, 0, jobID, -1, "")
-	if err != nil || len(p.Data) == 0 {
-		return 0
+	if err != nil {
+		return 0, err
 	}
-	return idField(p.Data[0])
+	if len(p.Data) == 0 {
+		return 0, nil
+	}
+	return idField(p.Data[0]), nil
 }
 
 func jobTrigger(g *globals, args []string) int {
@@ -34,6 +37,10 @@ func jobTrigger(g *globals, args []string) int {
 		fmt.Fprintln(os.Stderr, "必须指定 --id")
 		return exitUsage
 	}
+	if *interval <= 0 {
+		fmt.Fprintln(os.Stderr, "--interval 必须大于 0")
+		return exitUsage
+	}
 	c, err := g.client()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -42,7 +49,11 @@ func jobTrigger(g *globals, args []string) int {
 
 	var baseline int64
 	if *watch {
-		baseline = c.latestLogID(*id)
+		baseline, err = c.latestLogID(*id)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "获取触发前日志基线失败（为避免误匹配历史日志，未触发任务）: %v\n", err)
+			return exitErr
+		}
 	}
 
 	form := url.Values{}

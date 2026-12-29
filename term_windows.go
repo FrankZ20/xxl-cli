@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -25,15 +26,12 @@ var (
 )
 
 func readPasswordPrompt(prompt string) (string, error) {
-	fmt.Fprint(os.Stderr, prompt)
 	handle := os.Stdin.Fd()
 
 	var oldMode uint32
-	r1, _, _ := procGetConsoleMode.Call(handle, uintptr(unsafe.Pointer(&oldMode)))
+	r1, _, getErr := procGetConsoleMode.Call(handle, uintptr(unsafe.Pointer(&oldMode)))
 	if r1 == 0 {
-		s, err := readLineWin(os.Stdin)
-		fmt.Fprintln(os.Stderr)
-		return s, err
+		return "", fmt.Errorf("无法关闭控制台回显（%v），请改用 --password-stdin 或 --password-env", getErr)
 	}
 
 	newMode := (oldMode &^ enableEchoInput) | enableLineInput | enableProcessedInput
@@ -42,8 +40,11 @@ func readPasswordPrompt(prompt string) (string, error) {
 		return "", fmt.Errorf("设置控制台无回显模式失败: %v", setErr)
 	}
 
+	var restoreOnce sync.Once
 	restore := func() {
-		_, _, _ = procSetConsoleMode.Call(handle, uintptr(oldMode))
+		restoreOnce.Do(func() {
+			_, _, _ = procSetConsoleMode.Call(handle, uintptr(oldMode))
+		})
 	}
 	defer func() {
 		restore()
@@ -65,6 +66,7 @@ func readPasswordPrompt(prompt string) (string, error) {
 		}
 	}()
 
+	fmt.Fprint(os.Stderr, prompt)
 	return readLineWin(os.Stdin)
 }
 

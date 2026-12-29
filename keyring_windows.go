@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -42,6 +43,9 @@ func winTargetName(service, account string) string {
 }
 
 func keyringSetWithService(service, account, username, password string) error {
+	if err := validateKeyringKey(service, account); err != nil {
+		return err
+	}
 	targetPtr, err := syscall.UTF16PtrFromString(winTargetName(service, account))
 	if err != nil {
 		return err
@@ -67,6 +71,10 @@ func keyringSetWithService(service, account, username, password string) error {
 		UserName:           userPtr,
 	}
 	r1, _, callErr := procCredWriteW.Call(uintptr(unsafe.Pointer(&cred)), 0)
+	runtime.KeepAlive(targetPtr)
+	runtime.KeepAlive(userPtr)
+	runtime.KeepAlive(pwBytes)
+	runtime.KeepAlive(&cred)
 	if r1 == 0 {
 		return fmt.Errorf("写入 Windows 凭据管理器失败: %w", callErr)
 	}
@@ -74,26 +82,32 @@ func keyringSetWithService(service, account, username, password string) error {
 }
 
 func keyringGetWithService(service, account string) (string, error) {
+	if err := validateKeyringKey(service, account); err != nil {
+		return "", err
+	}
 	targetPtr, err := syscall.UTF16PtrFromString(winTargetName(service, account))
 	if err != nil {
 		return "", err
 	}
-	var credPtr uintptr
+	var cred *winCredential
 	r1, _, callErr := procCredReadW.Call(
 		uintptr(unsafe.Pointer(targetPtr)),
 		uintptr(credTypeGeneric),
 		0,
-		uintptr(unsafe.Pointer(&credPtr)),
+		uintptr(unsafe.Pointer(&cred)),
 	)
+	runtime.KeepAlive(targetPtr)
 	if r1 == 0 {
 		if callErr == errorNotFound {
 			return "", errKeyringNotFound
 		}
 		return "", fmt.Errorf("读取 Windows 凭据管理器失败: %w", callErr)
 	}
-	defer procCredFree.Call(credPtr)
+	if cred == nil {
+		return "", errKeyringNotFound
+	}
+	defer procCredFree.Call(uintptr(unsafe.Pointer(cred)))
 
-	cred := (*winCredential)(unsafe.Pointer(credPtr))
 	if cred.CredentialBlobSize == 0 || cred.CredentialBlob == nil {
 		return "", nil
 	}
@@ -102,6 +116,9 @@ func keyringGetWithService(service, account string) (string, error) {
 }
 
 func keyringDeleteWithService(service, account string) error {
+	if err := validateKeyringKey(service, account); err != nil {
+		return err
+	}
 	targetPtr, err := syscall.UTF16PtrFromString(winTargetName(service, account))
 	if err != nil {
 		return err
@@ -111,6 +128,7 @@ func keyringDeleteWithService(service, account string) error {
 		uintptr(credTypeGeneric),
 		0,
 	)
+	runtime.KeepAlive(targetPtr)
 	if r1 == 0 && callErr != errorNotFound {
 		return fmt.Errorf("删除 Windows 凭据管理器条目失败: %w", callErr)
 	}

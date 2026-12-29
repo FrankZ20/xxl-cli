@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +27,7 @@ type Server struct {
 	Password    string `json:"password,omitempty"`
 	PasswordEnv string `json:"password_env,omitempty"`
 	Keyring     bool   `json:"keyring,omitempty"`
+	NoKeyring   bool   `json:"no_keyring,omitempty"`
 	Cookie      string `json:"cookie,omitempty"`
 	Mode        string `json:"mode,omitempty"`
 	APIVersion  string `json:"api_version,omitempty"`
@@ -33,6 +35,12 @@ type Server struct {
 }
 
 func expandHome(p string) string {
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+		return p
+	}
 	if strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
 			return filepath.Join(home, p[2:])
@@ -74,19 +82,47 @@ func loadConfig(flagPath string) (*Config, string, error) {
 	return cfg, p, nil
 }
 
+// saveConfig 使用唯一随机临时文件（0600）+ Sync + Rename 原子落盘，避免多进程并发竞争或残留敏感文件。
 func saveConfig(cfg *Config, p string) error {
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	tmpName := f.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		return err
+	}
+	success = true
+	return nil
 }
 
 func (c *Config) server(name string) (*Server, string, error) {
@@ -134,6 +170,7 @@ func (c *Config) suggestedAuthor(srv *Server, fallback string) string {
 }
 
 // promptLine 按单字节读取一行，避免与无回显密码读取共用 stdin 时产生缓冲区预读冲突。
+// 遇到 EOF（Ctrl-D）时显式返回 io.EOF，不静默接受默认值。
 func promptLine(label, def string) (string, error) {
 	if def != "" {
 		fmt.Fprintf(os.Stderr, "%s [%s]: ", label, def)
@@ -157,9 +194,7 @@ func promptLine(label, def string) (string, error) {
 				if len(buf) > 0 {
 					break
 				}
-				if def != "" {
-					return def, nil
-				}
+				fmt.Fprintln(os.Stderr)
 				return "", io.EOF
 			}
 			return "", err
@@ -223,9 +258,9 @@ func configInit(g *globals, args []string) int {
 	tokenEnv := fs.String("token-env", "", "从环境变量读取 token 的变量名")
 	apiVersion := fs.String("api-version", "", "xxl-job API 版本 auto|2.2|2.3")
 	username := fs.String("username", "", "调度中心登录用户名")
-	password := fs.String("password", "", "调度中心登录密码（存本机配置文件，0600）")
+	password := fs.String("password", "", "调度中心登录密码（明文存本机 0600 配置文件；推荐改用 xxl config login 存系统钥匙串）")
 	passwordEnv := fs.String("password-env", "", "从环境变量读取登录密码的变量名")
-	passwordStdin := fs.Bool("password-stdin", false, "从标准输入读取登录密码（避免出现在命令行历史里）")
+	passwordStdin := fs.Bool("password-stdin", false, "从标准输入读取登录密码（明文存本机 0600 配置文件）")
 	mode := fs.String("mode", "", "接口模式 auto|openapi|console（2.4.x 控制台接口用 console）")
 	group := fs.Int("group", 0, "默认执行器 id（查日志时用）")
 	if err := fs.Parse(args); err != nil {
@@ -240,12 +275,17 @@ func configInit(g *globals, args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return exitErr
 	}
+
 	isInteractive := stdinIsTTY() && !*passwordStdin
 	profileName := strings.TrimSpace(*name)
 	if !explicitFlags["name"] && isInteractive {
 		defName := firstNonEmpty(cfg.Current, "default")
 		v, perr := promptLine("profile 名称", defName)
-		if perr != nil && perr != io.EOF {
+		if perr == io.EOF {
+			fmt.Fprintln(os.Stderr, "已取消")
+			return exitUsage
+		}
+		if perr != nil {
 			fmt.Fprintln(os.Stderr, "读取 profile 名称失败:", perr)
 			return exitErr
 		}
@@ -255,6 +295,10 @@ func configInit(g *globals, args []string) int {
 	}
 	if profileName == "" {
 		profileName = "default"
+	}
+	if err := validateKeyringKey(keyringServiceName, keyringAccountKey(profileName)); err != nil {
+		fmt.Fprintln(os.Stderr, "profile 名称包含非法控制字符")
+		return exitUsage
 	}
 
 	srv := cfg.Servers[profileName]
@@ -266,7 +310,11 @@ func configInit(g *globals, args []string) int {
 		srv.Addr = strings.TrimRight(strings.TrimSpace(*addr), "/")
 	} else if isInteractive {
 		v, perr := promptLine("调度中心地址（含 /xxl-job-admin）", srv.Addr)
-		if perr != nil && perr != io.EOF {
+		if perr == io.EOF {
+			fmt.Fprintln(os.Stderr, "已取消")
+			return exitUsage
+		}
+		if perr != nil {
 			fmt.Fprintln(os.Stderr, "读取调度中心地址失败:", perr)
 			return exitErr
 		}
@@ -276,9 +324,11 @@ func configInit(g *globals, args []string) int {
 	}
 	if *token != "" {
 		srv.Token = *token
+		srv.TokenEnv = ""
 	}
 	if *tokenEnv != "" {
 		srv.TokenEnv = *tokenEnv
+		srv.Token = ""
 	}
 	if *apiVersion != "" {
 		srv.APIVersion = *apiVersion
@@ -288,6 +338,9 @@ func configInit(g *globals, args []string) int {
 	}
 	if *password != "" {
 		srv.Password = *password
+		srv.PasswordEnv = ""
+		srv.Keyring = false
+		srv.NoKeyring = false
 	}
 	if *passwordStdin {
 		b, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
@@ -297,10 +350,16 @@ func configInit(g *globals, args []string) int {
 		}
 		if pw := strings.TrimRight(string(b), "\r\n"); pw != "" {
 			srv.Password = pw
+			srv.PasswordEnv = ""
+			srv.Keyring = false
+			srv.NoKeyring = false
 		}
 	}
 	if *passwordEnv != "" {
 		srv.PasswordEnv = *passwordEnv
+		srv.Password = ""
+		srv.Keyring = false
+		srv.NoKeyring = false
 	}
 	if *mode != "" {
 		srv.Mode = *mode
@@ -311,10 +370,14 @@ func configInit(g *globals, args []string) int {
 
 	if explicitFlags["author"] {
 		srv.Author = strings.TrimSpace(*author)
-	} else if stdinIsTTY() && !*passwordStdin {
+	} else if isInteractive {
 		defAuthor := cfg.suggestedAuthor(srv, srv.Username)
 		v, perr := promptLine("默认任务负责人（author）", defAuthor)
-		if perr != nil && perr != io.EOF {
+		if perr == io.EOF {
+			fmt.Fprintln(os.Stderr, "已取消")
+			return exitUsage
+		}
+		if perr != nil {
 			fmt.Fprintln(os.Stderr, "读取默认负责人失败:", perr)
 			return exitErr
 		}
@@ -329,6 +392,11 @@ func configInit(g *globals, args []string) int {
 	}
 	if !strings.Contains(srv.Addr, "://") {
 		srv.Addr = "http://" + srv.Addr
+	}
+	u, err := url.Parse(srv.Addr)
+	if err != nil || u.Host == "" {
+		fmt.Fprintf(os.Stderr, "调度中心地址不合法: %s\n", srv.Addr)
+		return exitUsage
 	}
 	if cfg.Current == "" {
 		cfg.Current = profileName
@@ -360,6 +428,7 @@ func configPathCmd(g *globals, args []string) int {
 func configShow(g *globals, args []string) int {
 	fs := flag.NewFlagSet("config show", flag.ContinueOnError)
 	cfgFlag := fs.String("config", g.config, "配置文件路径")
+	jsonFlag := fs.Bool("json", g.jsonOut, "以纯 JSON 输出")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -382,7 +451,9 @@ func configShow(g *globals, args []string) int {
 		}
 		masked.Servers[name] = &c
 	}
-	fmt.Printf("# %s\n", p)
+	if !*jsonFlag {
+		fmt.Printf("# %s\n", p)
+	}
 	b, _ := json.MarshalIndent(masked, "", "  ")
 	fmt.Println(string(b))
 	return exitOK

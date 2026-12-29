@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -58,9 +59,9 @@ func newFastConnectClient(totalTimeout time.Duration) *http.Client {
 	}
 }
 
-func httpGetWithHeaders(url string, headers map[string]string, limit int64, timeout time.Duration) ([]byte, int, error) {
+func httpGetWithHeaders(rawURL string, headers map[string]string, limit int64, timeout time.Duration) ([]byte, int, error) {
 	client := newFastConnectClient(timeout)
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -70,7 +71,7 @@ func httpGetWithHeaders(url string, headers map[string]string, limit int64, time
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("请求 %s 失败: %w", url, err)
+		return nil, 0, fmt.Errorf("请求 %s 失败: %w", rawURL, err)
 	}
 	defer resp.Body.Close()
 	body, rerr := io.ReadAll(io.LimitReader(resp.Body, limit))
@@ -78,20 +79,34 @@ func httpGetWithHeaders(url string, headers map[string]string, limit int64, time
 		return nil, resp.StatusCode, rerr
 	}
 	if resp.StatusCode != http.StatusOK {
-		return body, resp.StatusCode, fmt.Errorf("请求 %s 返回 HTTP %d", url, resp.StatusCode)
+		return body, resp.StatusCode, fmt.Errorf("请求 %s 返回 HTTP %d", rawURL, resp.StatusCode)
 	}
 	return body, resp.StatusCode, nil
 }
 
-func httpGet(url string, limit int64, timeout time.Duration) ([]byte, error) {
-	b, _, err := httpGetWithHeaders(url, nil, limit, timeout)
+func httpGet(rawURL string, limit int64, timeout time.Duration) ([]byte, error) {
+	b, _, err := httpGetWithHeaders(rawURL, nil, limit, timeout)
 	return b, err
 }
 
-func fetchGitHubRelease(repo, targetVer string) (*ghRelease, error) {
+func validateGitHubRepo(repo string) error {
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(repo, " \t\r\n?#") {
+		return fmt.Errorf("GitHub 仓库格式不合法: %q（应为 owner/repo）", repo)
+	}
+	return nil
+}
+
+func fetchGitHubRelease(repo, targetVer string, timeout time.Duration) (*ghRelease, error) {
+	if err := validateGitHubRepo(repo); err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
 	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
 	if targetVer != "" {
-		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repo, targetVer)
+		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repo, url.PathEscape(targetVer))
 	}
 	headers := map[string]string{
 		"Accept": "application/vnd.github+json",
@@ -99,7 +114,7 @@ func fetchGitHubRelease(repo, targetVer string) (*ghRelease, error) {
 	if tok := firstNonEmpty(os.Getenv("XXL_GITHUB_TOKEN"), os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN")); tok != "" {
 		headers["Authorization"] = "Bearer " + tok
 	}
-	b, code, err := httpGetWithHeaders(apiURL, headers, 4<<20, 20*time.Second)
+	b, code, err := httpGetWithHeaders(apiURL, headers, 4<<20, timeout)
 	if err != nil {
 		if code == http.StatusNotFound {
 			if targetVer == "" {
@@ -179,7 +194,9 @@ func downloadWithMirrorFallback(rawURL, explicitMirror string, allowAutoMirror b
 	return nil, lastErr
 }
 
-func resolveGitHubAssetAndHash(rel *ghRelease, wantName, explicitMirror string, allowAutoMirror bool) (downloadURL string, expectedSHA256 string, err error) {
+// resolveGitHubAssetAndHash 返回目标归档包下载 URL 及官方可信 SHA256。
+// 安全约束：SHA256 校验值仅从官方 api.github.com digest 或直连 GitHub 官方 checksums.txt 获取，绝不走第三方镜像。
+func resolveGitHubAssetAndHash(rel *ghRelease, wantName string) (downloadURL string, expectedSHA256 string, err error) {
 	var targetAsset *ghAsset
 	var checksumAsset *ghAsset
 	for i := range rel.Assets {
@@ -206,9 +223,10 @@ func resolveGitHubAssetAndHash(rel *ghRelease, wantName, explicitMirror string, 
 	if checksumAsset == nil || checksumAsset.BrowserDownloadURL == "" {
 		return "", "", fmt.Errorf("Release %s 未提供官方 SHA256 摘要或 checksums.txt", rel.TagName)
 	}
-	cb, derr := downloadWithMirrorFallback(checksumAsset.BrowserDownloadURL, explicitMirror, allowAutoMirror, 1<<20, 30*time.Second)
+	// 安全兜底：checksums.txt 仅允许直连 GitHub 官方获取，防止第三方镜像同时伪造包与校验文件
+	cb, derr := httpGet(checksumAsset.BrowserDownloadURL, 1<<20, 20*time.Second)
 	if derr != nil {
-		return "", "", fmt.Errorf("获取 checksums.txt 失败: %w", derr)
+		return "", "", fmt.Errorf("直连 GitHub 官方获取 checksums.txt 失败（为防篡改不走第三方镜像）: %w", derr)
 	}
 	sums := parseChecksumsText(string(cb))
 	h, ok := sums[wantName]
@@ -234,7 +252,7 @@ func fetchLatestStatic(base string) (*latestManifest, error) {
 }
 
 func fetchChecksumsStatic(base, ver string) (map[string]string, error) {
-	b, err := httpGet(base+"/"+ver+"/checksums.txt", 1<<20, 20*time.Second)
+	b, err := httpGet(base+"/"+url.PathEscape(ver)+"/checksums.txt", 1<<20, 20*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +289,11 @@ func isNewer(latest, current string) bool {
 	if !ok2 {
 		return true
 	}
-	for i := 0; i < 3; i++ {
+	n := len(lp)
+	if len(cp) > n {
+		n = len(cp)
+	}
+	for i := 0; i < n; i++ {
 		var l, c int
 		if i < len(lp) {
 			l = lp[i]
@@ -297,19 +319,20 @@ func archiveName() string {
 }
 
 func extractBinary(name string, data []byte) ([]byte, error) {
+	const maxBinSize = 200 << 20
 	if strings.HasSuffix(name, ".zip") {
 		zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 		if err != nil {
 			return nil, err
 		}
 		for _, f := range zr.File {
-			if filepath.Base(f.Name) == "xxl.exe" {
+			if !f.FileInfo().IsDir() && filepath.Base(f.Name) == "xxl.exe" {
 				rc, err := f.Open()
 				if err != nil {
 					return nil, err
 				}
 				defer rc.Close()
-				return io.ReadAll(rc)
+				return io.ReadAll(io.LimitReader(rc, maxBinSize))
 			}
 		}
 		return nil, fmt.Errorf("压缩包里没有 xxl.exe")
@@ -328,8 +351,8 @@ func extractBinary(name string, data []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if filepath.Base(hdr.Name) == "xxl" {
-			return io.ReadAll(tr)
+		if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == "xxl" {
+			return io.ReadAll(io.LimitReader(tr, maxBinSize))
 		}
 	}
 	return nil, fmt.Errorf("压缩包里没有 xxl")
@@ -430,7 +453,7 @@ func cmdSelfUpdate(g *globals, args []string) int {
 		reqTarget = normalizeVersion(*target)
 	}
 
-	rel, err := fetchGitHubRelease(repo, reqTarget)
+	rel, err := fetchGitHubRelease(repo, reqTarget, g.timeout)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitErr
@@ -450,7 +473,7 @@ func cmdSelfUpdate(g *globals, args []string) int {
 	}
 
 	wantArchive := archiveName()
-	dlURL, expectedSHA256, err := resolveGitHubAssetAndHash(rel, wantArchive, mirror, !*noMirror)
+	dlURL, expectedSHA256, err := resolveGitHubAssetAndHash(rel, wantArchive)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitErr
@@ -464,21 +487,28 @@ func cmdSelfUpdate(g *globals, args []string) int {
 }
 
 func selfUpdateFromStatic(g *globals, baseURL, target string, check, yes bool) int {
-	latest, err := fetchLatestStatic(baseURL)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return exitErr
-	}
-	targetVer := latest.Version
-	if target != "" {
+	var targetVer, notes string
+	if target != "" && !check {
 		targetVer = normalizeVersion(target)
-	}
-	if check {
-		return reportUpdateCheck(g.jsonOut, latest.Version, latest.Notes)
-	}
-	if target == "" && !isNewer(latest.Version, version) {
-		fmt.Printf("已是最新版本 %s\n", version)
-		return exitOK
+	} else {
+		latest, err := fetchLatestStatic(baseURL)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return exitErr
+		}
+		targetVer = latest.Version
+		notes = latest.Notes
+		if target != "" {
+			targetVer = normalizeVersion(target)
+			notes = ""
+		}
+		if check {
+			return reportUpdateCheck(g.jsonOut, targetVer, notes)
+		}
+		if target == "" && !isNewer(latest.Version, version) {
+			fmt.Printf("已是最新版本 %s\n", version)
+			return exitOK
+		}
 	}
 	if code, ok := confirmSelfUpdate(yes, targetVer); !ok {
 		return code
@@ -495,12 +525,12 @@ func selfUpdateFromStatic(g *globals, baseURL, target string, check, yes bool) i
 		fmt.Fprintf(os.Stderr, "checksums.txt 里没有 %s\n", wantArchive)
 		return exitErr
 	}
-	data, err := httpGet(baseURL+"/"+targetVer+"/"+wantArchive, 200<<20, 5*time.Minute)
+	data, err := httpGet(baseURL+"/"+url.PathEscape(targetVer)+"/"+wantArchive, 200<<20, 5*time.Minute)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitErr
 	}
-	return verifyAndInstallBinary(wantArchive, data, expected, targetVer, latest.Notes)
+	return verifyAndInstallBinary(wantArchive, data, expected, targetVer, notes)
 }
 
 func reportUpdateCheck(jsonOut bool, latestVer, notes string) int {

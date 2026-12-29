@@ -16,6 +16,13 @@ PLATFORMS="${PLATFORMS:-darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 window
 GO="${GO:-go}"
 REPO="${XXL_GITHUB_REPO:-FrankZ20/xxl-cli}"
 
+if [ -z "$OUT" ] || [ "$OUT" = "/" ]; then
+  echo "非法的输出目录 OUT=$OUT" >&2
+  exit 1
+fi
+command -v "$GO" >/dev/null 2>&1 || { echo "缺少 Go 编译器: $GO" >&2; exit 1; }
+command -v zip >/dev/null 2>&1 || { echo "缺少 zip 命令（打包 Windows 归档需要）" >&2; exit 1; }
+
 rm -rf "$OUT"
 mkdir -p "$OUT/$VERSION"
 
@@ -44,7 +51,14 @@ else
 fi
 
 cp install.sh install.ps1 "$OUT/"
-printf '{"version":"%s","notes":"%s"}\n' "$VERSION" "${NOTES//\"/\\\"}" > "$OUT/latest.json"
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import json,sys; print(json.dumps({"version":sys.argv[1],"notes":sys.argv[2]}, ensure_ascii=False))' "$VERSION" "$NOTES" > "$OUT/latest.json"
+elif command -v jq >/dev/null 2>&1; then
+  jq -n --arg v "$VERSION" --arg n "$NOTES" '{version:$v,notes:$n}' > "$OUT/latest.json"
+else
+  esc_notes=$(printf '%s' "$NOTES" | tr '\r\n' '  ' | sed 's/\\/\\\\/g; s/"/\\"/g')
+  printf '{"version":"%s","notes":"%s"}\n' "$VERSION" "$esc_notes" > "$OUT/latest.json"
+fi
 echo "构建完成: $OUT/$VERSION"
 
 if [ "${1:-}" = "--publish" ]; then
@@ -54,13 +68,18 @@ if [ "${1:-}" = "--publish" ]; then
   command -v gh >/dev/null 2>&1 || { echo "发布需要安装 GitHub CLI (gh)" >&2; exit 1; }
 
   echo "正在发布 $VERSION 到 GitHub Releases ($REPO) ..."
+  extra_flags=()
+  case "$VERSION" in
+    *-*) extra_flags+=(--prerelease) ;;
+  esac
   if gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
     gh release upload "$VERSION" "$OUT/$VERSION/"* --clobber --repo "$REPO"
   else
     gh release create "$VERSION" "$OUT/$VERSION/"* \
       --repo "$REPO" \
       --title "$VERSION" \
-      --notes "$NOTES"
+      --notes "$NOTES" \
+      "${extra_flags[@]}"
   fi
   echo "已发布: https://github.com/$REPO/releases/tag/$VERSION"
 fi

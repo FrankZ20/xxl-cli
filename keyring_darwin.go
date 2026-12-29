@@ -18,6 +18,9 @@ const (
 // keyringSetWithService 使用 security -i 从 stdin 传入命令，避免密码出现在进程参数列表中。
 // 存储值统一编码为纯 ASCII 的 "b64:<base64>"，彻底消除引号、反斜杠及非 ASCII 字节的解析差异。
 func keyringSetWithService(service, account, _ string, password string) error {
+	if err := validateKeyringKey(service, account); err != nil {
+		return err
+	}
 	if _, err := exec.LookPath(macSecurityBin); err != nil {
 		return errKeyringUnavailable
 	}
@@ -29,13 +32,22 @@ func keyringSetWithService(service, account, _ string, password string) error {
 	cmd.Stdin = strings.NewReader(cmdLine)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("写入 macOS 钥匙串失败: %s (%w)", strings.TrimSpace(stderr.String()), err)
+	err := cmd.Run()
+	errText := strings.TrimSpace(stderr.String())
+	// security -i 在部分错误场景下可能返回退出码 0 但向 stderr 输出错误，因此两者均须检查。
+	if err != nil || errText != "" {
+		if err != nil {
+			return fmt.Errorf("写入 macOS 钥匙串失败: %s (%w)", errText, err)
+		}
+		return fmt.Errorf("写入 macOS 钥匙串失败: %s", errText)
 	}
 	return nil
 }
 
 func keyringGetWithService(service, account string) (string, error) {
+	if err := validateKeyringKey(service, account); err != nil {
+		return "", err
+	}
 	if _, err := exec.LookPath(macSecurityBin); err != nil {
 		return "", errKeyringUnavailable
 	}
@@ -64,6 +76,9 @@ func keyringGetWithService(service, account string) (string, error) {
 }
 
 func keyringDeleteWithService(service, account string) error {
+	if err := validateKeyringKey(service, account); err != nil {
+		return err
+	}
 	if _, err := exec.LookPath(macSecurityBin); err != nil {
 		return errKeyringUnavailable
 	}

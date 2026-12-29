@@ -11,6 +11,9 @@ import (
 )
 
 func keyringSetWithService(service, account, _ string, password string) error {
+	if err := validateKeyringKey(service, account); err != nil {
+		return err
+	}
 	bin, err := secretToolPath()
 	if err != nil {
 		return err
@@ -27,6 +30,9 @@ func keyringSetWithService(service, account, _ string, password string) error {
 }
 
 func keyringGetWithService(service, account string) (string, error) {
+	if err := validateKeyringKey(service, account); err != nil {
+		return "", err
+	}
 	bin, err := secretToolPath()
 	if err != nil {
 		return "", err
@@ -49,12 +55,22 @@ func keyringGetWithService(service, account string) (string, error) {
 }
 
 func keyringDeleteWithService(service, account string) error {
+	if err := validateKeyringKey(service, account); err != nil {
+		return err
+	}
 	bin, err := secretToolPath()
 	if err != nil {
 		return err
 	}
 	cmd := exec.Command(bin, "clear", "service", service, "account", account)
-	_ = cmd.Run()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 1 && stderr.Len() == 0 {
+			return nil
+		}
+		return fmt.Errorf("删除 secret-tool 凭据失败: %s (%w)", strings.TrimSpace(stderr.String()), err)
+	}
 	return nil
 }
 

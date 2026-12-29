@@ -101,7 +101,8 @@ func usage() {
   job list|get|create|update|start|stop|rm|trigger
   group list                      查看执行器分组（id、appname、标题）
   log list                        查看执行记录和失败原因
-  self-update [--check]           升级自身
+  self-update [--check] [--version vX.Y.Z] [--mirror URL] [--yes]
+                                  从 GitHub Releases 升级自身
   version                         显示版本
 
 示例:

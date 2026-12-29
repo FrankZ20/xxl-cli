@@ -19,7 +19,10 @@ import (
 	"time"
 )
 
-const loginCookieKey = "XXL_JOB_LOGIN_IDENTITY="
+const (
+	loginCookieName = "XXL_JOB_LOGIN_IDENTITY"
+	loginCookieKey  = loginCookieName + "="
+)
 
 // authenticateDirect 直接调用调度中心 POST /login 校验账号密码，并返回会话 Cookie。
 func authenticateDirect(baseURL, username, password string, timeout time.Duration) (string, error) {
@@ -81,25 +84,31 @@ func authenticateDirect(baseURL, username, password string, timeout time.Duratio
 
 	cookieHeader := extractLoginCookies(resp.Cookies())
 	if cookieHeader == "" {
-		return "", fmt.Errorf("登录响应成功但未返回会话 Cookie（请检查调度中心地址或反向代理配置）")
+		return "", fmt.Errorf("登录响应成功但未返回 %s 会话 Cookie（请检查调度中心地址或反向代理配置）", loginCookieName)
 	}
 	return cookieHeader, nil
 }
 
+// extractLoginCookies 提取登录响应中的有效 Cookie：过滤 MaxAge<0 删指令、按名去重保留最新值，
+// 且严格要求包含 XXL_JOB_LOGIN_IDENTITY，避免把网关下发的无关 Cookie 误判为登录成功。
 func extractLoginCookies(cookies []*http.Cookie) string {
-	var parts []string
-	hasIdentity := false
+	var order []string
+	values := map[string]string{}
 	for _, ck := range cookies {
-		if ck.Name == "" || ck.Value == "" {
+		if ck.Name == "" || ck.Value == "" || ck.MaxAge < 0 {
 			continue
 		}
-		if ck.Name == "XXL_JOB_LOGIN_IDENTITY" {
-			hasIdentity = true
+		if _, exists := values[ck.Name]; !exists {
+			order = append(order, ck.Name)
 		}
-		parts = append(parts, ck.Name+"="+ck.Value)
+		values[ck.Name] = ck.Value
 	}
-	if !hasIdentity && len(parts) == 0 {
+	if values[loginCookieName] == "" {
 		return ""
+	}
+	parts := make([]string, 0, len(order))
+	for _, name := range order {
+		parts = append(parts, name+"="+values[name])
 	}
 	return strings.Join(parts, "; ")
 }
@@ -217,7 +226,7 @@ func cmdConfigLogin(g *globals, args []string) int {
 	noKeyring := fs.Bool("no-keyring", false, "不将密码写入系统凭据库（仅保存本次登录 Cookie）")
 	useBrowser := fs.Bool("browser", false, "使用浏览器网页登录代替终端账号密码输入")
 	noBrowser := fs.Bool("no-browser", false, "浏览器模式下只打印地址，不自动打开浏览器")
-	timeout := fs.Duration("timeout", 5*time.Minute, "登录超时时间")
+	timeout := fs.Duration("timeout", 5*time.Minute, "登录超时时间（直连模式默认 15s，显式传参时生效）")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -240,8 +249,8 @@ func cmdConfigLogin(g *globals, args []string) int {
 			return exitUsage
 		}
 		v, perr := promptLine("profile 名称", cfg.Current)
-		if perr == io.EOF || (perr == nil && strings.TrimSpace(v) == "") {
-			fmt.Fprintln(os.Stderr, "profile 名称不能为空")
+		if perr == io.EOF {
+			fmt.Fprintln(os.Stderr, "已取消")
 			return exitUsage
 		}
 		if perr != nil {
@@ -252,6 +261,10 @@ func cmdConfigLogin(g *globals, args []string) int {
 	}
 	if profileName == "" {
 		fmt.Fprintln(os.Stderr, "profile 名称不能为空")
+		return exitUsage
+	}
+	if err := validateKeyringKey(keyringServiceName, keyringAccountKey(profileName)); err != nil {
+		fmt.Fprintln(os.Stderr, "profile 名称包含非法控制字符")
 		return exitUsage
 	}
 
@@ -265,7 +278,11 @@ func cmdConfigLogin(g *globals, args []string) int {
 	if addr == "" {
 		if isInteractive {
 			addr, err = promptLine("调度中心地址（含 /xxl-job-admin）", srv.Addr)
-			if err != nil && err != io.EOF {
+			if err == io.EOF {
+				fmt.Fprintln(os.Stderr, "已取消")
+				return exitUsage
+			}
+			if err != nil {
 				fmt.Fprintln(os.Stderr, "读取输入失败:", err)
 				return exitErr
 			}
@@ -303,7 +320,11 @@ func cmdConfigLogin(g *globals, args []string) int {
 	if username == "" {
 		if isInteractive {
 			username, err = promptLine("登录账号", srv.Username)
-			if err != nil && err != io.EOF {
+			if err == io.EOF {
+				fmt.Fprintln(os.Stderr, "已取消")
+				return exitUsage
+			}
+			if err != nil {
 				fmt.Fprintln(os.Stderr, "读取账号失败:", err)
 				return exitErr
 			}
@@ -335,16 +356,22 @@ func cmdConfigLogin(g *globals, args []string) int {
 			return exitUsage
 		}
 	case isInteractive:
-		password, err = readPasswordPrompt("登录密码: ")
-		if err != nil && err != io.EOF {
+		existing := existingPasswordFor(profileName, srv)
+		pwLabel := "登录密码: "
+		if existing != "" {
+			pwLabel = "登录密码（留空回车沿用已保存密码）: "
+		}
+		password, err = readPasswordPrompt(pwLabel)
+		if err == io.EOF {
+			fmt.Fprintln(os.Stderr, "已取消")
+			return exitUsage
+		}
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "读取密码失败:", err)
 			return exitErr
 		}
-		if password == "" {
-			// 若该 profile 已有系统钥匙串或本地密码，支持直接回车复用
-			if existing := existingPasswordFor(profileName, srv); existing != "" {
-				password = existing
-			}
+		if password == "" && existing != "" {
+			password = existing
 		}
 	default:
 		password = existingPasswordFor(profileName, srv)
@@ -354,13 +381,30 @@ func cmdConfigLogin(g *globals, args []string) int {
 		return exitUsage
 	}
 
-	// 每个环境初始化/登录时配置默认任务负责人（author）
+	reqTimeout := g.timeout
+	if explicitFlags["timeout"] {
+		reqTimeout = *timeout
+	}
+	if reqTimeout <= 0 {
+		reqTimeout = 15 * time.Second
+	}
+	cookieHeader, err := authenticateDirect(addr, username, password, reqTimeout)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitErr
+	}
+
+	// 登录验证通过后再配置该环境的默认任务负责人（author），避免密码输错多填一步
 	if explicitFlags["author"] {
 		srv.Author = strings.TrimSpace(*authorFlag)
 	} else if isInteractive {
 		defAuthor := cfg.suggestedAuthor(srv, username)
 		authorVal, perr := promptLine("默认任务负责人（author）", defAuthor)
-		if perr != nil && perr != io.EOF {
+		if perr == io.EOF {
+			fmt.Fprintln(os.Stderr, "已取消")
+			return exitUsage
+		}
+		if perr != nil {
 			fmt.Fprintln(os.Stderr, "读取默认负责人失败:", perr)
 			return exitErr
 		}
@@ -369,16 +413,6 @@ func cmdConfigLogin(g *globals, args []string) int {
 		}
 	} else if srv.Author == "" {
 		srv.Author = username
-	}
-
-	reqTimeout := g.timeout
-	if reqTimeout <= 0 {
-		reqTimeout = 15 * time.Second
-	}
-	cookieHeader, err := authenticateDirect(addr, username, password, reqTimeout)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return exitErr
 	}
 
 	srv.Username = username
@@ -390,22 +424,29 @@ func cmdConfigLogin(g *globals, args []string) int {
 		srv.PasswordEnv = *passEnv
 		srv.Password = ""
 		srv.Keyring = false
+		srv.NoKeyring = false
 		_ = keyringDelete(profileName)
 		autoRenewNote = fmt.Sprintf("过期将通过环境变量 %s 自动续期", *passEnv)
 	case *savePass:
 		srv.Password = password
+		srv.PasswordEnv = ""
 		srv.Keyring = false
+		srv.NoKeyring = false
 		_ = keyringDelete(profileName)
 		autoRenewNote = "密码已存入本机 0600 配置文件，过期自动续期"
 	case *noKeyring:
 		srv.Password = ""
+		srv.PasswordEnv = ""
 		srv.Keyring = false
+		srv.NoKeyring = true
 		_ = keyringDelete(profileName)
 		autoRenewNote = "仅保存会话 Cookie（未启用凭据库自动续期）"
 	default:
+		srv.PasswordEnv = ""
+		srv.Password = ""
+		srv.NoKeyring = false
 		if kerr := keyringSet(profileName, username, password); kerr != nil {
 			srv.Keyring = false
-			srv.Password = ""
 			if errors.Is(kerr, errKeyringUnavailable) {
 				fmt.Fprintln(os.Stderr, "提示: 当前系统无可用钥匙串，仅保存长期会话 Cookie（如需过期自动续期可加 --password-env 或 --save-password）")
 			} else {
@@ -414,7 +455,6 @@ func cmdConfigLogin(g *globals, args []string) int {
 			autoRenewNote = "仅保存会话 Cookie"
 		} else {
 			srv.Keyring = true
-			srv.Password = ""
 			autoRenewNote = "密码已存入系统凭据库，Cookie 过期时自动静默续期"
 		}
 	}
@@ -456,7 +496,11 @@ func loginViaBrowser(cfg *Config, cfgPath string, srv *Server, profileName strin
 	} else if isInteractive {
 		defAuthor := cfg.suggestedAuthor(srv, srv.Username)
 		authorVal, perr := promptLine("默认任务负责人（author）", defAuthor)
-		if perr != nil && perr != io.EOF {
+		if perr == io.EOF {
+			fmt.Fprintln(os.Stderr, "已取消")
+			return exitUsage
+		}
+		if perr != nil {
 			fmt.Fprintln(os.Stderr, "读取默认负责人失败:", perr)
 			return exitErr
 		}
