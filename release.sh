@@ -79,7 +79,7 @@ if [ "${1:-}" = "--publish" ]; then
       --repo "$REPO" \
       --title "$VERSION" \
       --notes "$NOTES" \
-      "${extra_flags[@]}"
+      ${extra_flags[@]+"${extra_flags[@]}"}
   fi
   echo "已发布: https://github.com/$REPO/releases/tag/$VERSION"
 fi
